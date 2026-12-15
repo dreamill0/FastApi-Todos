@@ -1,4 +1,5 @@
 import base64
+import os
 import subprocess
 import sys
 import time
@@ -9,11 +10,13 @@ from urllib.request import urlopen
 import pytest
 from pytest_html import extras
 from pytest_metadata.plugin import metadata_key
+from sqlalchemy import create_engine
+from sqlalchemy.orm import sessionmaker
+from sqlalchemy.pool import StaticPool
 
 from tests.ui_config import BASE_URL
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
-TODO_FILE = PROJECT_ROOT / "todo.json"
 
 
 def pytest_configure(config):
@@ -22,14 +25,42 @@ def pytest_configure(config):
     config.stash[metadata_key]["Scope"] = "To-Do List UI: 추가/완료토글/수정/삭제"
 
 
+@pytest.fixture(autouse=True)
+def test_db():
+    """TestClient로 main을 직접 호출하는 테스트는 테스트마다 새 in-memory SQLite DB를 쓴다."""
+    import main
+    from database import Base, get_db
+
+    engine = create_engine(
+        "sqlite://",
+        connect_args={"check_same_thread": False},
+        poolclass=StaticPool,                    # 모든 세션이 같은 in-memory 연결을 공유
+    )
+    Base.metadata.create_all(bind=engine)
+    TestingSession = sessionmaker(bind=engine, autoflush=False, expire_on_commit=False)
+
+    def override_get_db():
+        db = TestingSession()
+        try:
+            yield db
+        finally:
+            db.close()
+
+    main.app.dependency_overrides[get_db] = override_get_db
+    yield TestingSession
+    main.app.dependency_overrides.pop(get_db, None)
+    engine.dispose()
+
+
 @pytest.fixture(scope="session")
-def live_server():
-    """UI 테스트 동안 로컬 uvicorn 서버를 띄우고, 끝나면 todo.json을 원상 복구한다."""
-    original_todo_json = TODO_FILE.read_text(encoding="utf-8") if TODO_FILE.exists() else None
+def live_server(tmp_path_factory):
+    """UI 테스트 동안 임시 SQLite DB를 쓰는 로컬 uvicorn 서버를 띄운다."""
+    db_file = tmp_path_factory.mktemp("live_server") / "todos.db"
 
     process = subprocess.Popen(
         [sys.executable, "-m", "uvicorn", "main:app", "--host", "127.0.0.1", "--port", "8765"],
         cwd=PROJECT_ROOT,
+        env={**os.environ, "DATABASE_URL": f"sqlite:///{db_file}"},
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
     )
@@ -52,8 +83,6 @@ def live_server():
             process.wait(timeout=10)
         except subprocess.TimeoutExpired:
             process.kill()
-        if original_todo_json is not None:
-            TODO_FILE.write_text(original_todo_json, encoding="utf-8")
 
 
 @pytest.hookimpl(hookwrapper=True)

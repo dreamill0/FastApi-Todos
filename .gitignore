@@ -1,0 +1,16 @@
+# Python 캐시
+__pycache__/
+*.pyc
+
+# 테스트 리포트 (pytest-html 생성물)
+*_report.html
+report.html
+
+# 환경변수 (실제 값). 예시는 .env.example 참고
+.env
+
+# 로컬 개발/테스트용 SQLite DB
+*.db
+
+# JMeter 결과 (docker compose 의 jmeter 서비스가 ./results 에 생성)
+results/

@@ -10,3 +10,5 @@ playwright>=1.63.0        # UI 테스트 (Chromium, headless) - 설치 후 `play
 requests>=2.31.0
 prometheus-fastapi-instrumentator>=8.1.0   # ← 추가: Starlette 1.x 지원 버전 (7.x 이하는 설치 충돌)
 prometheus-client>=0.26.0                  # ← 추가
+sqlalchemy>=2.0.36        # ORM (todo.json 대신 DB 저장)
+psycopg[binary]>=3.2.3    # PostgreSQL 드라이버 (DATABASE_URL=postgresql+psycopg://...)

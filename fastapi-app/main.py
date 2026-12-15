@@ -1,24 +1,31 @@
-import json
-import logging                                   
-import sys                                       
-import time                                      
+import logging
+import sys
+import time
+from contextlib import asynccontextmanager
 from pathlib import Path
-
-from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import FileResponse
-from fastapi.templating import Jinja2Templates
-from pydantic import BaseModel, Field
 from typing import Optional
+
+from fastapi import Depends, FastAPI, HTTPException, Request
+from fastapi.responses import FileResponse
 from prometheus_fastapi_instrumentator import Instrumentator  # Prometheus 메트릭 수집
+from pydantic import BaseModel, ConfigDict, Field
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+import models
+from database import Base, engine, get_db
 
 BASE_DIR = Path(__file__).resolve().parent       # main.py 가 있는 폴더
-TODO_FILE = BASE_DIR / "todo.json"
 INDEX_FILE = BASE_DIR / "templates" / "index.html"
 
-if not TODO_FILE.exists():                       # 파일이 없으면 빈 목록으로 생성
-    TODO_FILE.write_text("[]", encoding="utf-8")
 
-app = FastAPI(title="To-Do List API")
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    Base.metadata.create_all(bind=engine)        # 테이블이 없으면 생성 (이미 있으면 그대로 둠)
+    yield
+
+
+app = FastAPI(title="To-Do List API", lifespan=lifespan)
 
 # Prometheus 메트릭 엔드포인트(/metrics) 자동 수집 설정
 Instrumentator().instrument(app).expose(app, endpoint="/metrics", include_in_schema=False)
@@ -59,24 +66,26 @@ class TodoStatusUpdate(BaseModel):
     completed: bool
 
 class TodoItem(TodoIn):                          # 서버가 돌려주는 데이터 (id 있음)
+    model_config = ConfigDict(from_attributes=True)   # SQLAlchemy 객체 → 응답 모델 변환 허용
     id: int
 
 
-def load_todos() -> list[TodoItem]:
-    raw = TODO_FILE.read_text(encoding="utf-8") if TODO_FILE.exists() else "[]"
-    return [TodoItem(**t) for t in json.loads(raw)]
+# 정렬 허용 컬럼 (예전 JSON 방식과 동일하게, 그 외 값이면 정렬을 건너뛰고 id 순서 유지)
+SORTABLE_COLUMNS = {
+    "id": models.Todo.id,
+    "title": models.Todo.title,
+    "description": models.Todo.description,
+    "category": models.Todo.category,
+    "priority": models.Todo.priority,
+    "completed": models.Todo.completed,
+}
 
 
-def save_todos(todos: list[TodoItem]) -> None:
-    data = json.dumps([t.model_dump() for t in todos], indent=2, ensure_ascii=False)
-    TODO_FILE.write_text(data, encoding="utf-8")
-
-
-def find_index(todos: list[TodoItem], todo_id: int) -> int:
-    for i, todo in enumerate(todos):
-        if todo.id == todo_id:
-            return i
-    raise HTTPException(404, "To-Do item not found")
+def get_todo_or_404(db: Session, todo_id: int) -> models.Todo:
+    todo = db.get(models.Todo, todo_id)
+    if todo is None:
+        raise HTTPException(404, "To-Do item not found")
+    return todo
 
 
 @app.get("/todos")                                            # 목록 조회 (카테고리, 정렬, 페이지네이션 지원)
@@ -85,58 +94,59 @@ def get_todos(
     skip: int = 0,
     limit: int = 100,
     sort_by: str = "id",
-    order: str = "asc"
+    order: str = "asc",
+    db: Session = Depends(get_db),
 ) -> list[TodoItem]:
-    todos = load_todos()
-    
+    stmt = select(models.Todo)
+
     # 1. 카테고리 필터링 (전체가 아니거나 값이 있을 때)
     if category and category != "전체":
-        todos = [t for t in todos if t.category == category]
-        
-    # 2. 정렬 (Sorting)
-    reverse_flag = (order.lower() == "desc")
-    try:
-        todos = sorted(todos, key=lambda x: getattr(x, sort_by, 0), reverse=reverse_flag)
-    except AttributeError:
-        pass  # 잘못된 필드명인 경우 정렬을 건너뜁니다.
-        
+        stmt = stmt.where(models.Todo.category == category)
+
+    # 2. 정렬 (Sorting) - 값이 같으면 id 오름차순 (예전 파이썬 안정 정렬과 같은 결과)
+    column = SORTABLE_COLUMNS.get(sort_by)
+    if column is not None:
+        if column.type.python_type is str and db.get_bind().dialect.name == "postgresql":
+            column = column.collate("C")                     # 파이썬 문자열 비교(코드포인트 순)와 맞춤
+        stmt = stmt.order_by(column.desc() if order.lower() == "desc" else column.asc())
+    stmt = stmt.order_by(models.Todo.id.asc())
+
     # 3. 페이지네이션 (Skip & Limit)
+    if skip >= 0 and limit >= 0:
+        return db.scalars(stmt.offset(skip).limit(limit)).all()
+    todos = db.scalars(stmt).all()                           # 음수 값은 예전처럼 파이썬 슬라이싱 규칙 그대로
     return todos[skip : skip + limit]
 
 
 @app.post("/todos", status_code=201)                           # 할 일 추가
-def create_todo(payload: TodoIn) -> TodoItem:
-    todos = load_todos()
-    new_id = max((t.id for t in todos), default=0) + 1
-    todo = TodoItem(id=new_id, **payload.model_dump())
-    save_todos(todos + [todo])
+def create_todo(payload: TodoIn, db: Session = Depends(get_db)) -> TodoItem:
+    todo = models.Todo(**payload.model_dump())
+    db.add(todo)
+    db.commit()
     return todo
 
 
 @app.put("/todos/{todo_id}", responses={404: {"description": "Not Found"}})  # 전체 수정
-def update_todo(todo_id: int, payload: TodoIn) -> TodoItem:
-    todos = load_todos()
-    todo = TodoItem(id=todo_id, **payload.model_dump())
-    todos[find_index(todos, todo_id)] = todo
-    save_todos(todos)
+def update_todo(todo_id: int, payload: TodoIn, db: Session = Depends(get_db)) -> TodoItem:
+    todo = get_todo_or_404(db, todo_id)
+    for field, value in payload.model_dump().items():
+        setattr(todo, field, value)
+    db.commit()
     return todo
 
 
 @app.delete("/todos/{todo_id}", status_code=204, responses={404: {"description": "Not Found"}})  # 삭제
-def delete_todo(todo_id: int) -> None:
-    todos = load_todos()
-    del todos[find_index(todos, todo_id)]
-    save_todos(todos)
+def delete_todo(todo_id: int, db: Session = Depends(get_db)) -> None:
+    db.delete(get_todo_or_404(db, todo_id))
+    db.commit()
 
 
 @app.patch("/todos/{todo_id}/status", responses={404: {"description": "Not Found"}})  # 완료 상태만 수정
-def update_todo_status(todo_id: int, payload: TodoStatusUpdate) -> TodoItem:
-    todos = load_todos()
-    idx = find_index(todos, todo_id)
-    
-    todos[idx].completed = payload.completed
-    save_todos(todos)
-    return todos[idx]
+def update_todo_status(todo_id: int, payload: TodoStatusUpdate, db: Session = Depends(get_db)) -> TodoItem:
+    todo = get_todo_or_404(db, todo_id)
+    todo.completed = payload.completed
+    db.commit()
+    return todo
 
 
 @app.get("/", include_in_schema=False)                         # 프론트엔드 HTML 화면 서빙
