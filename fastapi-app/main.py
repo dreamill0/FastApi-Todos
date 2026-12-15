@@ -1,5 +1,6 @@
 import json
-import logging                                   
+import logging
+import os
 import sys                                       
 import time                                      
 from pathlib import Path
@@ -12,7 +13,8 @@ from typing import Optional
 from prometheus_fastapi_instrumentator import Instrumentator  # Prometheus 메트릭 수집
 
 BASE_DIR = Path(__file__).resolve().parent       # main.py 가 있는 폴더
-TODO_FILE = BASE_DIR / "todo.json"
+# 테스트에서는 TODO_FILE 환경변수로 임시 파일을 지정해 실제 todo.json을 건드리지 않음
+TODO_FILE = Path(os.environ.get("TODO_FILE", BASE_DIR / "todo.json"))
 INDEX_FILE = BASE_DIR / "templates" / "index.html"
 
 if not TODO_FILE.exists():                       # 파일이 없으면 빈 목록으로 생성

@@ -1,4 +1,5 @@
 import base64
+import os
 import subprocess
 import sys
 import time
@@ -13,7 +14,6 @@ from pytest_metadata.plugin import metadata_key
 from tests.ui_config import BASE_URL
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
-TODO_FILE = PROJECT_ROOT / "todo.json"
 
 
 def pytest_configure(config):
@@ -22,14 +22,27 @@ def pytest_configure(config):
     config.stash[metadata_key]["Scope"] = "To-Do List UI: 추가/완료토글/수정/삭제"
 
 
+@pytest.fixture(autouse=True)
+def isolated_todo_file(tmp_path, monkeypatch):
+    """TestClient로 main을 직접 호출하는 테스트가 실제 todo.json 대신 임시 파일을 쓰게 한다."""
+    import main
+
+    todo_file = tmp_path / "todo.json"
+    todo_file.write_text("[]", encoding="utf-8")
+    monkeypatch.setattr(main, "TODO_FILE", todo_file)
+    return todo_file
+
+
 @pytest.fixture(scope="session")
-def live_server():
-    """UI 테스트 동안 로컬 uvicorn 서버를 띄우고, 끝나면 todo.json을 원상 복구한다."""
-    original_todo_json = TODO_FILE.read_text(encoding="utf-8") if TODO_FILE.exists() else None
+def live_server(tmp_path_factory):
+    """UI 테스트 동안 임시 todo.json을 쓰는 로컬 uvicorn 서버를 띄운다."""
+    todo_file = tmp_path_factory.mktemp("live_server") / "todo.json"
+    todo_file.write_text("[]", encoding="utf-8")
 
     process = subprocess.Popen(
         [sys.executable, "-m", "uvicorn", "main:app", "--host", "127.0.0.1", "--port", "8765"],
         cwd=PROJECT_ROOT,
+        env={**os.environ, "TODO_FILE": str(todo_file)},
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
     )
@@ -52,8 +65,6 @@ def live_server():
             process.wait(timeout=10)
         except subprocess.TimeoutExpired:
             process.kill()
-        if original_todo_json is not None:
-            TODO_FILE.write_text(original_todo_json, encoding="utf-8")
 
 
 @pytest.hookimpl(hookwrapper=True)
