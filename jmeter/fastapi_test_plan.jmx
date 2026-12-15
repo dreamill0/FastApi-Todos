@@ -79,19 +79,20 @@
         </HTTPSamplerProxy>
         <hashTree/>
 
-        <!-- 샘플러 2: POST /users (사용자 생성)
+        <!-- 샘플러 2: POST /todos (할 일 생성)
+             [수정 4] 앱에 없는 /users 엔드포인트를 호출해 404가 나던 것을 /todos 로 변경
              [수정 1] postBodyRaw 가 false(기본값)였습니다. 그래서 JSON 이 요청 바디가 아니라
                       form 파라미터 이름으로 전송되어 FastAPI 가 422 를 돌려주고 있었습니다.
              [수정 2] contentEncoding 은 Content-Type 이 아니라 문자셋 지정입니다.
                       application/json 은 Header Manager 로 보내야 합니다.
-             [수정 3] 바디 앞뒤의 개행/들여쓰기 공백 제거. 이메일은 중복 방지를 위해 유니크하게 생성 -->
-        <HTTPSamplerProxy guiclass="HttpTestSampleGui" testclass="HTTPSamplerProxy" testname="POST /users" enabled="true">
+             [수정 3] 바디 앞뒤의 개행/들여쓰기 공백 제거. 제목은 스레드/카운터로 유니크하게 생성 -->
+        <HTTPSamplerProxy guiclass="HttpTestSampleGui" testclass="HTTPSamplerProxy" testname="POST /todos" enabled="true">
           <boolProp name="HTTPSampler.postBodyRaw">true</boolProp>
           <elementProp name="HTTPsampler.Arguments" elementType="Arguments">
             <collectionProp name="Arguments.arguments">
               <elementProp name="" elementType="HTTPArgument">
                 <boolProp name="HTTPArgument.always_encode">false</boolProp>
-                <stringProp name="Argument.value">{"name": "Test User ${__threadNum}", "email": "test-${__threadNum}-${__counter(FALSE,)}@example.com"}</stringProp>
+                <stringProp name="Argument.value">{"title": "JMeter ${__threadNum}-${__counter(FALSE,)}", "description": "load test", "category": "부하테스트"}</stringProp>
                 <stringProp name="Argument.metadata">=</stringProp>
               </elementProp>
             </collectionProp>
@@ -99,7 +100,7 @@
           <stringProp name="HTTPSampler.domain"></stringProp>
           <stringProp name="HTTPSampler.port"></stringProp>
           <stringProp name="HTTPSampler.protocol"></stringProp>
-          <stringProp name="HTTPSampler.path">/users</stringProp>
+          <stringProp name="HTTPSampler.path">/todos</stringProp>
           <stringProp name="HTTPSampler.method">POST</stringProp>
           <boolProp name="HTTPSampler.follow_redirects">true</boolProp>
           <boolProp name="HTTPSampler.auto_redirects">false</boolProp>
@@ -124,15 +125,15 @@
           <hashTree/>
         </hashTree>
 
-        <!-- 샘플러 3: GET /users (전체 사용자 조회) -->
-        <HTTPSamplerProxy guiclass="HttpTestSampleGui" testclass="HTTPSamplerProxy" testname="GET /users" enabled="true">
+        <!-- 샘플러 3: GET /todos (할 일 목록 조회) -->
+        <HTTPSamplerProxy guiclass="HttpTestSampleGui" testclass="HTTPSamplerProxy" testname="GET /todos" enabled="true">
           <elementProp name="HTTPsampler.Arguments" elementType="Arguments">
             <collectionProp name="Arguments.arguments"/>
           </elementProp>
           <stringProp name="HTTPSampler.domain"></stringProp>
           <stringProp name="HTTPSampler.port"></stringProp>
           <stringProp name="HTTPSampler.protocol"></stringProp>
-          <stringProp name="HTTPSampler.path">/users</stringProp>
+          <stringProp name="HTTPSampler.path">/todos</stringProp>
           <stringProp name="HTTPSampler.method">GET</stringProp>
           <boolProp name="HTTPSampler.follow_redirects">true</boolProp>
           <boolProp name="HTTPSampler.auto_redirects">false</boolProp>

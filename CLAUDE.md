@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Overview
 
-A small FastAPI To-Do app (`fastapi-app/`) wrapped in a DevOps/observability lab stack (`docker-compose.yml`): Prometheus + node-exporter, Grafana, Loki + Alloy, InfluxDB + JMeter, and SonarQube. Comments and UI text are in Korean.
+A small FastAPI To-Do app (`fastapi-app/`, stored in PostgreSQL via SQLAlchemy) wrapped in a DevOps/observability lab stack (`docker-compose.yml`): Prometheus + node-exporter, Grafana, Loki + Alloy, InfluxDB + JMeter, and SonarQube. Comments and UI text are in Korean.
 
 ## Commands
 
@@ -16,7 +16,7 @@ source venv/bin/activate                    # local venv (system python3 has no 
 pip install -r requirements.txt
 playwright install chromium                 # needed once for Playwright UI tests
 
-uvicorn main:app --reload --port 8000       # local dev server
+uvicorn main:app --reload --port 8000       # local dev server (no DATABASE_URL → SQLite fastapi-app/todos.db)
 
 pytest tests/test_main.py                   # unit tests (TestClient, no server needed)
 pytest tests/test_main.py::test_get_todos_with_category_filter   # single test
@@ -29,20 +29,23 @@ pytest --html=report.html --self-contained-html
 Stack (from repo root):
 
 ```bash
+cp .env.example .env                        # DB credentials etc. (.env is gitignored)
 docker compose up -d --build                # app on host :5001, Grafana :3001, Prometheus :7070, SonarQube :9000
+docker compose exec fastapi-app python scripts/migrate_json_to_db.py   # one-time: copy todo.json into Postgres (idempotent)
 docker compose --profile test up jmeter     # load test → results/ and InfluxDB (my-bucket)
 ```
 
 ## Architecture
 
-- **App is a single file**: `fastapi-app/main.py`. No database — todos are persisted to `fastapi-app/todo.json` via `load_todos()`/`save_todos()` which read/rewrite the whole file on every request. IDs are `max(id)+1`. `GET /` serves the static `templates/index.html` (vanilla JS calling the `/todos` REST API; despite the Jinja2 import, no templating is used).
-- **Models**: `TodoIn` (client payload) → `TodoItem` (adds `id`). `PUT` replaces the whole item; `PATCH /todos/{id}/status` toggles only `completed`. `GET /todos` supports `category` (`"전체"` = all), `sort_by`/`order`, `skip`/`limit`.
-- **Tests never touch the real `todo.json`**: `main.TODO_FILE` can be overridden with the `TODO_FILE` env var. In `tests/conftest.py`, the autouse `isolated_todo_file` fixture monkeypatches `main.TODO_FILE` to a per-test temp file (starts as `[]`), and `live_server` launches uvicorn with `TODO_FILE` pointing to a session temp file. New tests get this isolation automatically.
-- **Test targets differ**: unit tests use `TestClient`; UI tests (Selenium + Playwright) hit a locally spawned server at `tests/ui_config.py:BASE_URL` (`127.0.0.1:8765`); integration tests hit `127.0.0.1:5001` (the dockerized app). `conftest.py` attaches screenshots on UI-test failure to the pytest-html report.
+- **App**: routes in `fastapi-app/main.py`, engine/session + `get_db` dependency in `database.py`, SQLAlchemy `Todo` model in `models.py`. The DB comes from the `DATABASE_URL` env var (compose builds a `postgresql+psycopg://…@postgres:5432/…` URL from `POSTGRES_*` in `.env`; unset → local SQLite). Tables are created with `create_all` in the app lifespan — there are no migrations (Alembic), so schema changes to existing tables must be applied by hand. Postgres data lives in the `postgres-data` volume. `GET /` serves the static `templates/index.html` (vanilla JS calling the `/todos` REST API).
+- **`todo.json` is a backup only** (the pre-DB storage). The app no longer reads it; `scripts/migrate_json_to_db.py` imports it keeping ids and then resets the Postgres id sequence.
+- **Models**: `TodoIn` (client payload) → `TodoItem` (adds `id`). `PUT` replaces the whole item; `PATCH /todos/{id}/status` toggles only `completed`. `GET /todos` supports `category` (`"전체"` = all), `sort_by`/`order`, `skip`/`limit`. Its behavior intentionally mirrors the old in-memory Python implementation: an unknown `sort_by` means no sort, ties break by `id` ascending, string sorts use `COLLATE "C"` on Postgres (code-point order like Python), and negative `skip`/`limit` fall back to Python slicing.
+- **Tests never touch Postgres**: in `tests/conftest.py`, the autouse `test_db` fixture overrides `get_db` with a fresh in-memory SQLite DB per test (via `app.dependency_overrides`), and `live_server` launches uvicorn with `DATABASE_URL` pointing to a temp SQLite file. New tests get this isolation automatically. Note `TestClient(app)` is used without a `with` block, so the lifespan (`create_all`) does not run in unit tests — the fixture creates the schema.
+- **Test targets differ**: unit tests use `TestClient`; UI tests (Selenium + Playwright) hit a locally spawned server at `tests/ui_config.py:BASE_URL` (`127.0.0.1:8765`); integration tests hit `127.0.0.1:5001` (the dockerized app) and need no DB setup. `conftest.py` attaches screenshots on UI-test failure to the pytest-html report.
 
 ### Observability coupling
 
 - **Metrics**: `prometheus-fastapi-instrumentator` exposes `/metrics`. The Prometheus config actually used by compose is generated by the `config-init` service inline in `docker-compose.yml` (into a named volume) — `prometheus/prometheus.yml` is **not** mounted. Edit the compose heredoc to change scrape targets.
 - **Logs**: a custom HTTP middleware in `main.py` writes one access line per request to stdout in the format `IP - "METHOD PATH HTTP/1.1" STATUS 0.123s`; uvicorn's own access log is disabled to avoid double counting. Alloy (`alloy/config.alloy`) tails the Docker container whose compose service is `fastapi-app` and pushes to Loki with label `application="fastapi"`. Grafana LogQL queries parse this exact format — keep it stable, and keep the compose service name `fastapi-app`.
-- **Load testing**: `jmeter/fastapi_test_plan.jmx` takes `TARGET_HOST`/`TARGET_PORT`/`INFLUX_URL`/`THREADS`/`RAMP_UP`/`DURATION` as `-J` properties (set in compose) and writes to InfluxDB, which Grafana reads via the provisioned `InfluxDB-JMeter` datasource.
+- **Load testing**: `jmeter/fastapi_test_plan.jmx` takes `TARGET_HOST`/`TARGET_PORT`/`INFLUX_URL`/`THREADS`/`RAMP_UP`/`DURATION` as `-J` properties (set in compose), exercises `GET /`, `POST /todos`, `GET /todos` (each POST inserts a real row with category `부하테스트`), and writes to InfluxDB, which Grafana reads via the provisioned `InfluxDB-JMeter` datasource.
 - **SonarQube**: `fastapi-app/sonar-project.properties` (runs via Jenkins; token comes from Jenkins credentials, never put it in the file). HTML/JS/CSS are excluded from analysis.

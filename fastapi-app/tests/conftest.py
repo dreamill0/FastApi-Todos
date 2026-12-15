@@ -10,6 +10,9 @@ from urllib.request import urlopen
 import pytest
 from pytest_html import extras
 from pytest_metadata.plugin import metadata_key
+from sqlalchemy import create_engine
+from sqlalchemy.orm import sessionmaker
+from sqlalchemy.pool import StaticPool
 
 from tests.ui_config import BASE_URL
 
@@ -23,26 +26,41 @@ def pytest_configure(config):
 
 
 @pytest.fixture(autouse=True)
-def isolated_todo_file(tmp_path, monkeypatch):
-    """TestClient로 main을 직접 호출하는 테스트가 실제 todo.json 대신 임시 파일을 쓰게 한다."""
+def test_db():
+    """TestClient로 main을 직접 호출하는 테스트는 테스트마다 새 in-memory SQLite DB를 쓴다."""
     import main
+    from database import Base, get_db
 
-    todo_file = tmp_path / "todo.json"
-    todo_file.write_text("[]", encoding="utf-8")
-    monkeypatch.setattr(main, "TODO_FILE", todo_file)
-    return todo_file
+    engine = create_engine(
+        "sqlite://",
+        connect_args={"check_same_thread": False},
+        poolclass=StaticPool,                    # 모든 세션이 같은 in-memory 연결을 공유
+    )
+    Base.metadata.create_all(bind=engine)
+    TestingSession = sessionmaker(bind=engine, autoflush=False, expire_on_commit=False)
+
+    def override_get_db():
+        db = TestingSession()
+        try:
+            yield db
+        finally:
+            db.close()
+
+    main.app.dependency_overrides[get_db] = override_get_db
+    yield TestingSession
+    main.app.dependency_overrides.pop(get_db, None)
+    engine.dispose()
 
 
 @pytest.fixture(scope="session")
 def live_server(tmp_path_factory):
-    """UI 테스트 동안 임시 todo.json을 쓰는 로컬 uvicorn 서버를 띄운다."""
-    todo_file = tmp_path_factory.mktemp("live_server") / "todo.json"
-    todo_file.write_text("[]", encoding="utf-8")
+    """UI 테스트 동안 임시 SQLite DB를 쓰는 로컬 uvicorn 서버를 띄운다."""
+    db_file = tmp_path_factory.mktemp("live_server") / "todos.db"
 
     process = subprocess.Popen(
         [sys.executable, "-m", "uvicorn", "main:app", "--host", "127.0.0.1", "--port", "8765"],
         cwd=PROJECT_ROOT,
-        env={**os.environ, "TODO_FILE": str(todo_file)},
+        env={**os.environ, "DATABASE_URL": f"sqlite:///{db_file}"},
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
     )
